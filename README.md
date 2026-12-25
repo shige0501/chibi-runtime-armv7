@@ -78,7 +78,8 @@ memory: reading took 2.7 s instead of 0.3 s.
 
 - The output is not bit-identical to plain chibi-runtime: `exp`, `gelu`, softmax, the pulse train and the noise use faster approximations, ties round the other way,
   and block scales below 6.1e-5 count as 0. A speech recognizer read the same words
-  from both, but nobody has compared them in a listening test.
+  from both. One person compared 12 pairs without being told which was which, and found most of them alike and a few different; the answers were not kept,
+  so there are no counts, nor which one sounded better.
 - `cfg(target_arch = "arm")` assumes NEON. A CPU without it will crash.
 - Tried only on the IS01, and the C interface also on a Mac.
 - In Java, `stop` silences at once, but new text waits until the one or two sentences already given to the program are made. In C, returning non-zero from the
