@@ -1,0 +1,10 @@
+[workspace]
+members = ["lib", "cli"]
+exclude = ["chibi-runtime"]
+resolver = "3"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

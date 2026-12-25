@@ -1,0 +1,272 @@
+diff --git a/crates/core/src/integer.rs b/crates/core/src/integer.rs
+index c2322ae..2a24634 100644
+--- a/crates/core/src/integer.rs
++++ b/crates/core/src/integer.rs
+@@ -1,3 +1,4 @@
++// Changed by chibi-runtime-armv7: calls the kernels for ARMv7 with NEON.
+ //! Matrix products on the integers of Q4_1 weights. Each row's inputs are rounded to 8 bits a block of 32 at a time, each
+ //! block's products are added as integers, and the sum is scaled into a float32 output. The relaxed SIMD build adds sixteen
+ //! products in one instruction where the float32 product makes four, at the cost of the inputs' rounding.
+@@ -54,6 +55,13 @@ impl Q4<'_> {
+         assert!(x.len() >= rows * self.inputs);
+         let x = Rounded::of(x, rows, self.inputs);
+         let mut y = vec![0f32; rows * self.outputs];
++        #[cfg(target_arch = "arm")]
++        if true {
++            assert!(bias.is_none_or(|b| b.len() >= self.outputs));
++            assert!(self.inputs.is_multiple_of(BLOCK) && self.raw.len() >= self.outputs * (self.inputs / BLOCK) * Q4_BYTES);
++            unsafe { crate::neon::chibi_q4(x.values.as_ptr(), x.scale.as_ptr(), x.sum.as_ptr(), self.raw.as_ptr(), bias.map_or(std::ptr::null(), |b| b.as_ptr()), rows, self.inputs, self.outputs, y.as_mut_ptr()) };
++            return y;
++        }
+         let quads = rows.div_ceil(4);
+         let mut q = 0;
+         while q < quads {
+@@ -208,6 +216,11 @@ impl Rounded {
+     fn of(x: &[f32], rows: usize, inputs: usize) -> Self {
+         let (blocks, padded) = (inputs / BLOCK, rows.next_multiple_of(4));
+         let mut r = Rounded { values: vec![0; padded * inputs], scale: vec![0.0; padded * blocks], sum: vec![0.0; padded * blocks] };
++        #[cfg(target_arch = "arm")]
++        if true {
++            unsafe { crate::neon::chibi_round(x.as_ptr(), rows, inputs, r.values.as_mut_ptr(), r.scale.as_mut_ptr(), r.sum.as_mut_ptr()) };
++            return r;
++        }
+         for row in 0..rows {
+             let (q, l) = (row / 4, row % 4);
+             for b in 0..blocks {
+diff --git a/crates/core/src/lib.rs b/crates/core/src/lib.rs
+index 9e7b076..d3a27f6 100644
+--- a/crates/core/src/lib.rs
++++ b/crates/core/src/lib.rs
+@@ -1,3 +1,4 @@
++// Changed by chibi-runtime-armv7: calls the kernels for ARMv7 with NEON.
+ pub mod fastmath;
+ pub mod gguf;
+ pub mod integer;
+@@ -6,3 +7,5 @@ pub mod memory;
+ pub mod npy;
+ pub mod ops;
+ pub mod weights;
++#[cfg(target_arch = "arm")]
++pub mod neon;
+diff --git a/crates/core/src/linear.rs b/crates/core/src/linear.rs
+index 57ee275..0b548f2 100644
+--- a/crates/core/src/linear.rs
++++ b/crates/core/src/linear.rs
+@@ -1,3 +1,4 @@
++// Changed by chibi-runtime-armv7: calls the kernels for ARMv7 with NEON.
+ //! Matrix products over row-major arrays. Weights are read as stored and expanded sixteen output columns at a time into a tile
+ //! that every row of the input uses. Each output adds its inputs in input order, so the result is the same whatever the
+ //! weights' storage or layout.
+@@ -50,6 +51,12 @@ unsafe fn block(x: &[f32], xs: usize, w: &[f32], stride: usize, column: usize, r
+ #[allow(clippy::too_many_arguments)]
+ fn columns(x: &[f32], xs: usize, w: &[f32], stride: usize, column: usize, rows: usize, inputs: usize, outputs: usize, o: usize,
+            width: usize, y: &mut [f32]) {
++    #[cfg(target_arch = "arm")]
++    if rows > 0 && inputs > 0 {
++        assert!(x.len() >= (rows - 1) * xs + inputs && w.len() >= (inputs - 1) * stride + column + width && y.len() >= (rows - 1) * outputs + o + width);
++        unsafe { crate::neon::chibi_columns(x.as_ptr(), xs, w[column..].as_ptr(), stride, rows, inputs, width, y[o..].as_mut_ptr(), outputs) };
++        return;
++    }
+     let mut r = 0;
+     while r < rows {
+         let block = (rows - r).min(ROWS);
+diff --git a/crates/core/src/neon.rs b/crates/core/src/neon.rs
+new file mode 100644
+index 0000000..d487f5a
+--- /dev/null
++++ b/crates/core/src/neon.rs
+@@ -0,0 +1,17 @@
++//! ARMv7 kernels, in neon/kernels.c: 32-bit ARM's NEON is not in stable Rust.
++#[link(name = "chibi_neon", kind = "static")]
++unsafe extern "C" {
++    pub fn chibi_round(x: *const f32, rows: usize, inputs: usize, values: *mut i8, scale: *mut f32, sum: *mut f32);
++    pub fn chibi_q4(values: *const i8, scale: *const f32, sum: *const f32, raw: *const u8, bias: *const f32, rows: usize, inputs: usize, outputs: usize, y: *mut f32);
++    pub fn chibi_columns(x: *const f32, xs: usize, w: *const f32, ws: usize, rows: usize, inputs: usize, width: usize, y: *mut f32, ys: usize);
++    pub fn chibi_layer_norm(x: *mut f32, rows: usize, w: *const f32, b: *const f32, n: usize);
++    pub fn chibi_gelu(x: *mut f32, n: usize);
++    pub fn chibi_softmax(x: *mut f32, n: usize, scale: f32);
++    pub fn chibi_mla(y: *mut f32, a: *const f32, b: *const f32, n: usize);
++    pub fn chibi_mla1(y: *mut f32, a: *const f32, b: f32, n: usize);
++    pub fn chibi_butterfly(ra: *mut f32, ia: *mut f32, rb: *mut f32, ib: *mut f32, c: *const f32, s: *const f32, n: usize);
++    pub fn chibi_bins(re: *mut f32, im: *mut f32, cr: *const f32, ci: *const f32, p0: *const f32, p1: *const f32, size: usize) -> usize;
++    pub fn chibi_ramp(f: *mut f32, hop: usize, a: f32, b: f32);
++    pub fn chibi_pulse(o: *mut f32, within: *const f32, f: *const f32, n: usize, start: f32, top: f32);
++    pub fn chibi_gaussian(o: *mut f32, n: usize, seed: u32);
++}
+diff --git a/crates/core/src/ops.rs b/crates/core/src/ops.rs
+index 75e3008..2d89d7b 100644
+--- a/crates/core/src/ops.rs
++++ b/crates/core/src/ops.rs
+@@ -1,8 +1,14 @@
++// Changed by chibi-runtime-armv7: calls the kernels for ARMv7 with NEON.
+ //! Element-wise and row-wise operations over row-major [rows, width] arrays.
+ use crate::fastmath;
+ 
+ pub fn layer_norm(x: &mut [f32], weight: &[f32], bias: &[f32]) {
+     let width = weight.len();
++    #[cfg(target_arch = "arm")]
++    if true {
++        assert!(bias.len() >= width);
++        return unsafe { crate::neon::chibi_layer_norm(x.as_mut_ptr(), x.len() / width, weight.as_ptr(), bias.as_ptr(), width) };
++    }
+     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+     let x = if width.is_multiple_of(4) {
+         let mut quads = x.chunks_exact_mut(4 * width);
+@@ -77,6 +83,10 @@ pub fn normed(x: &[f32], weight: &[f32], bias: &[f32]) -> Vec<f32> {
+ 
+ /// The erf form, as PyTorch's F.gelu.
+ pub fn gelu(x: &mut [f32]) {
++    #[cfg(target_arch = "arm")]
++    if true {
++        return unsafe { crate::neon::chibi_gelu(x.as_mut_ptr(), x.len()) };
++    }
+     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+     let x = {
+         use core::arch::wasm32::*;
+diff --git a/crates/tts/src/fft.rs b/crates/tts/src/fft.rs
+index b45b17c..e05602c 100644
+--- a/crates/tts/src/fft.rs
++++ b/crates/tts/src/fft.rs
+@@ -1,3 +1,4 @@
++// Changed by chibi-runtime-armv7: calls the kernels for ARMv7 with NEON.
+ //! The radix-2 FFT of the source-filter head. The SIMD build does each butterfly with the same multiplications and additions
+ //! in the same order as the scalar one, without fused multiply-adds, so both give the same bits.
+ use std::f64::consts::PI;
+@@ -49,6 +50,11 @@ impl Fft {
+             for (re, im) in re.chunks_exact_mut(2 * half).zip(im.chunks_exact_mut(2 * half)) {
+                 let (re_a, re_b) = re.split_at_mut(half);
+                 let (im_a, im_b) = im.split_at_mut(half);
++                #[cfg(target_arch = "arm")]
++                if half >= 4 {
++                    unsafe { chibi_core::neon::chibi_butterfly(re_a.as_mut_ptr(), im_a.as_mut_ptr(), re_b.as_mut_ptr(), im_b.as_mut_ptr(), cos.as_ptr(), sin.as_ptr(), half) };
++                    continue;
++                }
+                 for k in 0..half {
+                     let (c, s) = (cos[k], sin[k]);
+                     let x = re_b[k] * c - im_b[k] * s;
+diff --git a/crates/tts/src/ops.rs b/crates/tts/src/ops.rs
+index 5124c74..3b73775 100644
+--- a/crates/tts/src/ops.rs
++++ b/crates/tts/src/ops.rs
+@@ -1,3 +1,4 @@
++// Changed by chibi-runtime-armv7: calls the kernels for ARMv7 with NEON.
+ //! Convolutions along rows and the attention's softmax, over row-major [rows, width] arrays.
+ use chibi_core::linear::{accumulate, row_of};
+ use chibi_core::weights::Weights;
+@@ -37,6 +38,11 @@ pub fn depthwise(x: &[f32], w: &[f32], bias: &[f32], rows: usize, channels: usiz
+         for t in 0..rows {
+             let Some(s) = (t + k).checked_sub(reach).filter(|s| *s < rows) else { continue };
+             let (ys, xs) = (&mut y[t * channels..(t + 1) * channels], &x[s * channels..(s + 1) * channels]);
++            #[cfg(target_arch = "arm")]
++            if true {
++                unsafe { chibi_core::neon::chibi_mla(ys.as_mut_ptr(), xs.as_ptr(), wk.as_ptr(), channels) };
++                continue;
++            }
+             for ((yv, xv), wv) in ys.iter_mut().zip(xs).zip(wk) {
+                 *yv += xv * wv;
+             }
+@@ -133,6 +139,10 @@ pub fn softmax(row: &mut [f32], scale: f32) {
+ /// The softmax of row · scale, in place.
+ #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+ pub fn softmax(row: &mut [f32], scale: f32) {
++    #[cfg(target_arch = "arm")]
++    if true {
++        return unsafe { chibi_core::neon::chibi_softmax(row.as_mut_ptr(), row.len(), scale) };
++    }
+     let top = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+     let mut total = 0.0;
+     for v in row.iter_mut() {
+diff --git a/crates/tts/src/signal.rs b/crates/tts/src/signal.rs
+index c0b64b1..7e792d2 100644
+--- a/crates/tts/src/signal.rs
++++ b/crates/tts/src/signal.rs
+@@ -1,3 +1,4 @@
++// Changed by chibi-runtime-armv7: calls the kernels for ARMv7 with NEON.
+ //! The source-filter head's signal processing: the pulse train, the per-frame filters (STFT, response
+ //! from a cepstrum, inverse STFT), the edge gain and the noise.
+ use std::f64::consts::PI;
+@@ -40,7 +41,15 @@ pub fn filter(source: &[f32], fft: &Fft, hop: usize, frames: usize, mut cepstrum
+             cepstrum(f + 1, &mut ci);
+         }
+         fft.run(&mut cr, &mut ci);
+-        for k in 0..=half {
++        #[allow(unused_mut)]
++        let mut done = 1;
++        #[cfg(target_arch = "arm")]
++        {
++            let rows = [0, 1].map(|j| phase.filter(|_| j == 0 || pair).map(|p| (0..=half).map(|k| p(f + j, k)).collect::<Vec<f32>>()));
++            let at = |j: usize| rows[j].as_ref().map_or(std::ptr::null(), |r| r.as_ptr());
++            done = unsafe { chibi_core::neon::chibi_bins(re.as_mut_ptr(), im.as_mut_ptr(), cr.as_ptr(), ci.as_ptr(), at(0), at(1), size) };
++        }
++        for k in (0..1).chain(done..half + 1) {
+             let m = (size - k) % size;
+             // Bin k of the two frames' spectra, from bins k and size - k of the transform of both.
+             let spectra = [((re[k] + re[m]) * 0.5, (im[k] - im[m]) * 0.5), ((im[k] + im[m]) * 0.5, (re[m] - re[k]) * 0.5)];
+@@ -94,6 +103,9 @@ pub fn pulse_train(f0: &[f32], sample_rate: f32, hop: usize, limit: f32) -> Vec<
+     let mut carried: i64 = 0;
+     for t in 0..frames {
+         let start = carried.rem_euclid(PHASE_STEPS) as f32 / PHASE_STEPS as f32;
++        #[cfg(target_arch = "arm")]
++        unsafe { chibi_core::neon::chibi_ramp(frequency.as_mut_ptr(), hop, knots[t], knots[t + 1]) };
++        #[cfg(not(target_arch = "arm"))]
+         for (j, f) in frequency.iter_mut().enumerate() {
+             let ramp = j as f32 / hop as f32;
+             *f = exp(knots[t] * (1.0 - ramp) + knots[t + 1] * ramp);
+@@ -107,6 +119,11 @@ pub fn pulse_train(f0: &[f32], sample_rate: f32, hop: usize, limit: f32) -> Vec<
+             *w = sum as f32;
+         }
+         // Apart from the sum, so that this loop becomes SIMD.
++        #[cfg(target_arch = "arm")]
++        assert!(hop.is_multiple_of(4));
++        #[cfg(target_arch = "arm")]
++        unsafe { chibi_core::neon::chibi_pulse(out[t * hop..(t + 1) * hop].as_mut_ptr(), within.as_ptr(), frequency.as_ptr(), hop, start, top) };
++        #[cfg(not(target_arch = "arm"))]
+         for ((o, &w), &f) in out[t * hop..(t + 1) * hop].iter_mut().zip(&within).zip(&frequency) {
+             let cycles = w + start;
+             let theta = two_pi * (cycles - cycles.floor());
+@@ -145,6 +162,13 @@ pub fn edge_gain(audio: &mut [f32], lead: usize, trail: usize, hop: usize) {
+ /// Standard normal noise from a small counter-based generator (not PyTorch's): value 2k and 2k + 1 from Box and Muller's
+ /// transform of uniform values 2k and 2k + 1, in float32.
+ pub fn gaussian(count: usize, seed: u32) -> Vec<f32> {
++    #[cfg(target_arch = "arm")]
++    if true {
++        let mut out = vec![0f32; count.next_multiple_of(8)];
++        unsafe { chibi_core::neon::chibi_gaussian(out.as_mut_ptr(), out.len(), seed) };
++        out.truncate(count);
++        return out;
++    }
+     // Uniform value k, in [0, 1) with 24 bits, so that 1 - u is never 0.
+     let uniform = |k: u32| {
+         let state = seed.wrapping_add(0x9E37_79B9).wrapping_add(0x6D2B_79F5u32.wrapping_mul(k + 1));
+@@ -177,6 +201,11 @@ pub fn phase_field(white: &[f32], bins: usize, smooth: usize, depth: f32, start:
+     let mut out = vec![0f32; steps * bins];
+     for s in 0..steps {
+         for (j, weight) in kernel.iter().enumerate() {
++            #[cfg(target_arch = "arm")]
++            if true {
++                unsafe { chibi_core::neon::chibi_mla1(out[s * bins..(s + 1) * bins].as_mut_ptr(), white[(s + j) * bins..(s + j + 1) * bins].as_ptr(), *weight, bins) };
++                continue;
++            }
+             for k in 0..bins {
+                 out[s * bins + k] += weight * white[(s + j) * bins + k];
+             }
+diff --git a/crates/yomi/src/ops.rs b/crates/yomi/src/ops.rs
+index 1d9f656..b630ef2 100644
+--- a/crates/yomi/src/ops.rs
++++ b/crates/yomi/src/ops.rs
+@@ -1,3 +1,4 @@
++// Changed by chibi-runtime-armv7: calls the kernels for ARMv7 with NEON.
+ //! The attention's softmax over a row.
+ 
+ /// exp(x) for x <= 0, within about 2 ulp and without branches.
+@@ -67,6 +68,10 @@ pub fn softmax(row: &mut [f32], scale: f32) {
+ /// The softmax of row · scale, in place.
+ #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+ pub fn softmax(row: &mut [f32], scale: f32) {
++    #[cfg(target_arch = "arm")]
++    if true {
++        return unsafe { chibi_core::neon::chibi_softmax(row.as_mut_ptr(), row.len(), scale) };
++    }
+     let top = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+     let mut total = 0.0;
+     for v in row.iter_mut() {
